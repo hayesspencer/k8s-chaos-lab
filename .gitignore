@@ -1,0 +1,14 @@
+# OS
+.DS_Store
+
+# Tool caches
+__pycache__/
+*.pyc
+
+# IDE
+.vscode/
+.idea/
+
+# Local cluster artifacts (never commit these)
+kubeconfig*
+crashloop-bundle-*

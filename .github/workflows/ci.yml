@@ -1,0 +1,101 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  shellcheck:
+    name: shellcheck bin + scenarios
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: shellcheck
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
+          shellcheck bin/*.sh scenarios/*/break.sh
+
+  manifests:
+    name: validate k8s manifests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: kubeval (offline manifest schema check)
+        run: |
+          curl -sL https://github.com/instrumenta/kubeval/releases/latest/download/kubeval-linux-amd64.tar.gz \
+            | sudo tar -xz -C /usr/local/bin kubeval
+          kubeval --strict --ignore-missing-schemas k8s/base/namespace.yaml k8s/base/deployment.yaml k8s/base/service.yaml
+
+  e2e:
+    name: end-to-end (kind cluster + scenario 1 + bundle collector)
+    runs-on: ubuntu-latest
+    needs: [shellcheck, manifests]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: install kind
+        uses: helm/kind-action@v1.10.0
+        with:
+          install_only: true
+          version: v0.31.0
+
+      - name: bring stack up
+        run: ./bin/up.sh
+
+      - name: pods are healthy
+        run: |
+          kubectl -n chaos-lab get pods -o wide
+          [ "$(kubectl -n chaos-lab get pods -l app=chaos-app --no-headers | grep -c Running)" -eq 2 ]
+
+      - name: inject scenario 1 — crashloop
+        run: ./bin/chaos.sh 01-crashloop
+
+      - name: wait for CrashLoopBackOff to register
+        run: |
+          for i in $(seq 1 18); do
+            if kubectl -n chaos-lab describe pods | grep -qE "BackOff|CrashLoopBackOff"; then
+              echo "✓ saw backoff signal after ${i}x5s"; exit 0
+            fi
+            sleep 5
+          done
+          echo "✗ never saw CrashLoopBackOff signal"
+          kubectl -n chaos-lab get pods -o wide
+          kubectl -n chaos-lab describe pods
+          exit 1
+
+      - name: run bundle collector
+        run: |
+          set +e
+          ./bin/crashloop-bundle.sh
+          rc=$?
+          # collector exits non-zero when it finds something — that's success here.
+          if [ "$rc" -ne 1 ]; then
+            echo "expected exit 1, got $rc"; exit 1
+          fi
+          ls -la /tmp/crashloop-bundle-*.tar.gz
+
+      - name: bundle contains previous.log with crash reason
+        run: |
+          bundle=$(ls -t /tmp/crashloop-bundle-*.tar.gz | head -1)
+          tar -xzOf "$bundle" "$(tar -tzf "$bundle" | grep previous.log | head -1)" \
+            | grep -q "CRASH_AT_START is set"
+
+      - name: heal
+        run: ./bin/chaos.sh heal
+
+      - name: pods healthy again
+        run: |
+          [ "$(kubectl -n chaos-lab get pods -l app=chaos-app --no-headers | grep -c Running)" -eq 2 ]
+
+      - name: dump on failure
+        if: failure()
+        run: |
+          kubectl -n chaos-lab get pods -o wide || true
+          kubectl -n chaos-lab describe pods || true
+          kubectl -n chaos-lab get events --sort-by=.lastTimestamp || true
+
+      - name: teardown
+        if: always()
+        run: FORCE=1 ./bin/down.sh

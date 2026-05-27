@@ -1,0 +1,7 @@
+# Single-node kind cluster. Resource-constrained on purpose so the
+# "Pending due to insufficient CPU" scenario actually has a chance to fire.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: chaos-lab
+nodes:
+  - role: control-plane
